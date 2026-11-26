@@ -3,6 +3,7 @@
 package ppath
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -28,17 +29,46 @@ func getTimes(path string) (created, modified, accessed time.Time) {
 func openHandle(path string) (windows.Handle, error) {
 	pointer, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return 0, windows.ERROR_ABANDONED_WAIT_0
+		return 0, err
 	}
 	return windows.CreateFile(
 		pointer,
 		windows.GENERIC_READ,
-		windows.FILE_SHARE_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil,
 		windows.OPEN_EXISTING,
-		windows.FILE_ATTRIBUTE_NORMAL,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_BACKUP_SEMANTICS,
 		0,
 	)
+}
+
+func diskUsage(path string) (Usage, error) {
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return Usage{}, fmt.Errorf("encode path %s: %w", path, err)
+	}
+
+	var freeBytesAvailable, totalNumberOfBytes, totalNumberOfFreeBytes uint64
+	if err := windows.GetDiskFreeSpaceEx(ptr, &freeBytesAvailable, &totalNumberOfBytes, &totalNumberOfFreeBytes); err != nil {
+		return Usage{}, fmt.Errorf("get disk free space for %s: %w", path, err)
+	}
+
+	var used uint64
+	if totalNumberOfBytes >= totalNumberOfFreeBytes {
+		used = totalNumberOfBytes - totalNumberOfFreeBytes
+	}
+
+	var usedPercent float64
+	if totalNumberOfBytes > 0 {
+		usedPercent = float64(used) / float64(totalNumberOfBytes) * 100.0
+	}
+
+	return Usage{
+		Total:       totalNumberOfBytes,
+		Used:        used,
+		Free:        freeBytesAvailable,
+		UsedPercent: usedPercent,
+	}, nil
 }
 
 func FileSystem[T ~string](dir T) (FileSystemType, error) {

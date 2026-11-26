@@ -25,8 +25,8 @@ import (
 )
 
 func main() {
-  p := path.New("/Users/matrix/Code/go/projects")
-  p = p.Join("path", "README.md")
+  p := ppath.New("/Users/matrix/Code/go/projects")
+  p = p.Join("ppath", "README.md")
 
   if !p.IsExist() {
     log.Fatal("README.md not found!")

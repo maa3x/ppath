@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"io"
+	"os"
 	"testing"
 )
 
@@ -204,6 +205,53 @@ func TestWriteZipArchive(t *testing.T) {
 		invalidZipDst := New("")
 		if err := srcFile.WriteZipArchive(invalidZipDst); err == nil {
 			t.Error("expected error for invalid zip destination, got nil")
+		}
+	})
+
+	t.Run("directory with symlink", func(t *testing.T) {
+		tempDir := t.TempDir()
+		srcDir := New(tempDir, "sym_dir")
+		if err := srcDir.MkdirIfNotExist(); err != nil {
+			t.Fatalf("MkdirIfNotExist: %v", err)
+		}
+		target := New(tempDir, "outside.txt")
+		if err := target.WriteFile([]byte("secret")); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		link := srcDir.Join("link.txt")
+		if err := os.Symlink(target.String(), link.String()); err != nil {
+			t.Skipf("symlink not supported: %v", err)
+		}
+
+		zipDst := New(tempDir, "sym.zip")
+		if err := srcDir.WriteZipArchive(zipDst); err != nil {
+			t.Fatalf("WriteZipArchive: %v", err)
+		}
+
+		r, err := zip.OpenReader(zipDst.String())
+		if err != nil {
+			t.Fatalf("zip.OpenReader: %v", err)
+		}
+		defer r.Close()
+
+		if len(r.File) != 1 {
+			t.Fatalf("expected 1 entry, got %d", len(r.File))
+		}
+		entry := r.File[0]
+		if entry.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("expected symlink mode on zip entry, got %v", entry.Mode())
+		}
+		rc, err := entry.Open()
+		if err != nil {
+			t.Fatalf("open entry: %v", err)
+		}
+		defer rc.Close()
+		got, err := io.ReadAll(rc)
+		if err != nil {
+			t.Fatalf("read entry: %v", err)
+		}
+		if string(got) != target.String() {
+			t.Errorf("expected symlink target %q, got %q", target.String(), string(got))
 		}
 	})
 }

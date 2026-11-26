@@ -37,3 +37,7 @@ func FileSystem[T ~string](dir T) (FileSystemType, error) {
 
 	return parseFileSystemType(unix.ByteSliceToString(st.Fstypename[:])), nil
 }
+
+func statfsBlockSize(st *unix.Statfs_t) uint64 {
+	return uint64(st.Bsize)
+}

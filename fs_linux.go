@@ -15,6 +15,20 @@ import (
 )
 
 func getTimes(path string) (created, modified, accessed time.Time) {
+	var stx unix.Statx_t
+	if err := unix.Statx(unix.AT_FDCWD, path, 0, unix.STATX_BASIC_STATS|unix.STATX_BTIME, &stx); err == nil {
+		modified = time.Unix(stx.Mtime.Sec, int64(stx.Mtime.Nsec))
+		accessed = time.Unix(stx.Atime.Sec, int64(stx.Atime.Nsec))
+		if stx.Mask&unix.STATX_BTIME != 0 && (stx.Btime.Sec != 0 || stx.Btime.Nsec != 0) {
+			created = time.Unix(stx.Btime.Sec, int64(stx.Btime.Nsec))
+		} else if stx.Ctime.Sec != 0 || stx.Ctime.Nsec != 0 {
+			created = time.Unix(stx.Ctime.Sec, int64(stx.Ctime.Nsec))
+		} else {
+			created = modified
+		}
+		return created, modified, accessed
+	}
+
 	info, err := os.Stat(path)
 	if err != nil {
 		return created, modified, accessed
@@ -121,4 +135,11 @@ var mountPathUnescaper = strings.NewReplacer(
 
 func unescapeMountPath(s string) string {
 	return mountPathUnescaper.Replace(s)
+}
+
+func statfsBlockSize(st *unix.Statfs_t) uint64 {
+	if st.Frsize > 0 {
+		return uint64(st.Frsize)
+	}
+	return uint64(st.Bsize)
 }

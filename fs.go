@@ -3,16 +3,17 @@ package ppath
 import (
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/maa3x/errz"
-	"github.com/shirou/gopsutil/v4/disk"
 )
 
 type FileSystemType string
@@ -116,36 +117,54 @@ func (p Path) Rename[T ~string](n T) error {
 	return os.Rename(string(p), string(n))
 }
 
-func (p Path) Copy[T ~string](dst T) error {
+// Copy copies a file or directory from p to dst.
+// If p and dst refer to the same file or directory, Copy is a no-op.
+func (p Path) Copy[T ~string](dst T) (retErr error) {
 	dp := Path(dst)
 	if p.IsDir() {
-		if err := dp.MkdirIfNotExist(); err != nil {
-			return err
+		if p.SameFile(dp) {
+			return nil
 		}
-		return os.CopyFS(string(dp), os.DirFS(string(p)))
+		if err := dp.MkdirIfNotExist(); err != nil {
+			return fmt.Errorf("create destination directory %s: %w", dp, err)
+		}
+		if err := os.CopyFS(string(dp), os.DirFS(string(p))); err != nil {
+			return fmt.Errorf("copy directory %s to %s: %w", p, dp, err)
+		}
+		return nil
 	}
-
-	src, err := p.Open()
-	if err != nil {
-		return fmt.Errorf("open source file: %w", err)
-	}
-	defer src.Close()
 
 	if dp.IsDir() {
 		dp = dp.Join(p.Base())
 	}
-	if err := dp.MakeParentDirIfNotExist(); err != nil {
-		return fmt.Errorf("create parent directory: %w", err)
+	if p.SameFile(dp) {
+		return nil
+	}
+
+	src, err := p.Open()
+	if err != nil {
+		return fmt.Errorf("open source file %s: %w", p, err)
+	}
+	defer src.Close()
+
+	if err = dp.MakeParentDirIfNotExist(); err != nil {
+		return fmt.Errorf("create parent directory for %s: %w", dp, err)
 	}
 
 	f, err := dp.OpenFile(os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
-		return err
+		return fmt.Errorf("open destination file %s: %w", dp, err)
 	}
-	defer f.Close()
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close destination file %s: %w", dp, closeErr)
+		}
+	}()
 
-	_, err = io.Copy(f, src)
-	return err
+	if _, err = io.Copy(f, src); err != nil {
+		return fmt.Errorf("copy %s to %s: %w", p, dp, err)
+	}
+	return nil
 }
 
 // MergeMove moves a file or directory from path p to dst.
@@ -170,24 +189,7 @@ func (p Path) MergeMove[T ~string](dst T) error {
 	}
 
 	if p.IsRegular() {
-		if dstP.IsDir() {
-			dstP = dstP.Join(p.Base())
-			if err := os.Rename(string(p), string(dstP)); err != nil {
-				return errz.E(err, "rename file")
-			}
-			return nil
-		}
-		if !dstP.IsRegular() {
-			return errz.E("destination is not a regular file")
-		}
-
-		if err := dstP.Remove(); err != nil {
-			return errz.E(err, "delete old file")
-		}
-		if err := os.Rename(string(p), string(dstP)); err != nil {
-			return errz.E(err, "rename file")
-		}
-		return nil
+		return p.mergeMoveRegular(dstP)
 	}
 
 	if !p.IsDir() {
@@ -213,16 +215,52 @@ func (p Path) MergeMove[T ~string](dst T) error {
 	return p.Remove()
 }
 
+func (p Path) mergeMoveRegular(dstP Path) error {
+	if dstP.IsDir() {
+		dstP = dstP.Join(p.Base())
+		if err := os.Rename(string(p), string(dstP)); err != nil {
+			return errz.E(err, "rename file")
+		}
+		return nil
+	}
+	if !dstP.IsRegular() {
+		return errz.E("destination is not a regular file")
+	}
+
+	if err := dstP.Remove(); err != nil {
+		return errz.E(err, "delete old file")
+	}
+	if err := os.Rename(string(p), string(dstP)); err != nil {
+		return errz.E(err, "rename file")
+	}
+	return nil
+}
+
+// Move moves a file or directory from p to dst, falling back to Copy+Remove on cross-device (EXDEV) errors.
 func (p Path) Move[T ~string](dst T) error {
 	if !p.IsExist() {
-		return errz.E("source file does not exist")
+		return errz.E("source file does not exist: " + string(p))
 	}
 
 	if err := Path(dst).MakeParentDirIfNotExist(); err != nil {
-		return fmt.Errorf("make parent directory: %w", err)
+		return fmt.Errorf("make parent directory for %s: %w", dst, err)
 	}
 
-	return p.Rename(string(dst))
+	err := p.Rename(string(dst))
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, syscall.EXDEV) {
+		return fmt.Errorf("move %s to %s: %w", p, dst, err)
+	}
+
+	if err := p.Copy(dst); err != nil {
+		return fmt.Errorf("cross-device copy %s to %s: %w", p, dst, err)
+	}
+	if err := p.Remove(); err != nil {
+		return fmt.Errorf("remove source after cross-device copy %s: %w", p, err)
+	}
+	return nil
 }
 
 func (p Path) MkdirIfNotExist() error {
@@ -254,23 +292,37 @@ func (p Path) ReadJSON() (any, error) {
 
 	var v any
 	err = json.NewDecoder(f).Decode(&v)
-	return v, err
+	if err != nil {
+		return nil, err
+	}
+	return v, nil
 }
 
-func (p Path) ReadFrom(r io.Reader) (int64, error) {
+// ReadFrom creates p and copies data from r into it.
+func (p Path) ReadFrom(r io.Reader) (n int64, retErr error) {
 	f, err := p.Create()
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("create %s: %w", p, err)
 	}
-	defer f.Close()
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close %s: %w", p, closeErr)
+		}
+	}()
 
-	return f.ReadFrom(r)
+	n, err = f.ReadFrom(r)
+	if err != nil {
+		return n, fmt.Errorf("read into %s: %w", p, err)
+	}
+	return n, nil
 }
 
+// ReadFromPath creates p and copies the contents of src into it.
+// Unlike Copy, ReadFromPath fails if p already exists or if src is a directory.
 func (p Path) ReadFromPath[T ~string](src T) (int64, error) {
 	f, err := Path(src).Open()
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("open source %s: %w", src, err)
 	}
 	defer f.Close()
 
@@ -334,37 +386,60 @@ func (p Path) WriteTo(w io.Writer) (int64, error) {
 	return f.WriteTo(w)
 }
 
-func (p Path) WriteToPath[T ~string](target T) error {
+// WriteToPath creates target and writes the contents of p to it.
+func (p Path) WriteToPath[T ~string](target T) (retErr error) {
 	f, err := Path(target).Create()
 	if err != nil {
-		return err
+		return fmt.Errorf("create target %s: %w", target, err)
 	}
-	defer f.Close()
+	defer func() {
+		if err := f.Close(); err != nil && retErr == nil {
+			retErr = fmt.Errorf("close target %s: %w", target, err)
+		}
+	}()
 
-	_, err = p.WriteTo(f)
-	return err
+	if _, err := p.WriteTo(f); err != nil {
+		return fmt.Errorf("write %s to %s: %w", p, target, err)
+	}
+	return nil
 }
 
-func (p Path) WriteJSON(v any) error {
+// WriteJSON encodes v as JSON to p, creating or truncating the file.
+func (p Path) WriteJSON(v any) (retErr error) {
 	f, err := p.OpenFile(os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
-		return errz.E(err, "open file")
+		return errz.E(err, "open file "+string(p))
 	}
-	defer f.Close()
+	defer func() {
+		if err := f.Close(); err != nil && retErr == nil {
+			retErr = errz.E(err, "close file "+string(p))
+		}
+	}()
 
-	return json.NewEncoder(f).Encode(v)
+	if err := json.NewEncoder(f).Encode(v); err != nil {
+		return errz.E(err, "encode json "+string(p))
+	}
+	return nil
 }
 
-func (p Path) WriteIndentedJSON(v any) error {
+// WriteIndentedJSON encodes v as indented JSON to p, creating or truncating the file.
+func (p Path) WriteIndentedJSON(v any) (retErr error) {
 	f, err := p.OpenFile(os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
-		return errz.E(err, "open file")
+		return errz.E(err, "open file "+string(p))
 	}
-	defer f.Close()
+	defer func() {
+		if err := f.Close(); err != nil && retErr == nil {
+			retErr = errz.E(err, "close file "+string(p))
+		}
+	}()
 
 	enc := json.NewEncoder(f)
 	enc.SetIndent("", "  ")
-	return enc.Encode(v)
+	if err := enc.Encode(v); err != nil {
+		return errz.E(err, "encode json "+string(p))
+	}
+	return nil
 }
 
 func (p Path) Stat() (fs.FileInfo, error) {
@@ -388,39 +463,32 @@ func (p Path) SizeX() int64 {
 	return size
 }
 
-// TotalSize returns the size of the file. For directories, it recursively
-// calculates the total size including all entries.
+// TotalSize returns the size of the file. For directories, it walks
+// the directory tree without following symlinks and sums all entry sizes.
 func (p Path) TotalSize() (int64, error) {
-	fi, err := p.Stat()
+	fi, err := os.Lstat(string(p))
 	if err != nil {
-		return 0, err
-	}
-
-	// For regular files, return the file size
-	if fi.Mode().IsRegular() {
-		return fi.Size(), nil
+		return 0, fmt.Errorf("lstat %s: %w", p, err)
 	}
 
 	if !fi.IsDir() {
-		// For other types (symlinks, devices, etc.), return just the size
 		return fi.Size(), nil
 	}
 
-	// For directories, calculate total size recursively
-	total := fi.Size()
-
-	entries, err := p.ReadDir()
-	if err != nil {
-		return 0, fmt.Errorf("read directory: %w", err)
-	}
-
-	for _, entry := range entries {
-		entryPath := p.Join(entry.Name())
-		size, err := entryPath.TotalSize()
-		if err != nil {
-			return 0, fmt.Errorf("get size of %s: %w", entry.Name(), err)
+	var total int64
+	err = filepath.WalkDir(string(p), func(_ string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
-		total += size
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		total += info.Size()
+		return nil
+	})
+	if err != nil {
+		return 0, fmt.Errorf("walk %s: %w", p, err)
 	}
 
 	return total, nil
@@ -436,6 +504,7 @@ func (p Path) Walk(fn fs.WalkDirFunc) error {
 	return filepath.WalkDir(string(p), fn)
 }
 
+// Usage holds filesystem disk usage statistics.
 type Usage struct {
 	Total       uint64
 	Used        uint64
@@ -443,18 +512,9 @@ type Usage struct {
 	UsedPercent float64
 }
 
-func (p Path) Usage() (u Usage, err error) {
-	var s *disk.UsageStat
-	if s, err = disk.Usage(string(p)); err != nil {
-		return Usage{}, err
-	}
-
-	return Usage{
-		Total:       s.Total,
-		Used:        s.Used,
-		Free:        s.Free,
-		UsedPercent: s.UsedPercent,
-	}, nil
+// Usage returns disk usage statistics for the filesystem containing p.
+func (p Path) Usage() (Usage, error) {
+	return diskUsage(string(p))
 }
 
 func (p Path) IsEqual[T ~string](target T) bool {
@@ -509,32 +569,37 @@ func (p Path) IsDev() bool {
 	return fi.Mode()&fs.ModeDevice != 0
 }
 
+// IsExist reports whether p exists on the filesystem.
 func (p Path) IsExist() bool {
 	_, err := p.Stat()
 	return err == nil
 }
 
+// Exists is an alias for IsExist.
 func (p Path) Exists() bool {
 	return p.IsExist()
 }
 
+// DoesNotExist reports whether p does not exist on the filesystem.
 func (p Path) DoesNotExist() bool {
 	return !p.IsExist()
 }
 
+// IsWritable reports whether p is writable by creating a temporary file (for directories)
+// or opening the file for writing (for regular files).
 func (p Path) IsWritable() bool {
 	if !p.IsExist() {
 		return false
 	}
 
 	if p.IsDir() {
-		tp := p.Join(".tmp_check_write")
-		f, err := os.OpenFile(string(tp), os.O_WRONLY|os.O_CREATE, 0o600)
+		f, err := os.CreateTemp(string(p), ".tmp_check_write-*")
 		if err != nil {
 			return false
 		}
+		name := f.Name()
 		f.Close()
-		tp.Remove()
+		os.Remove(name)
 		return true
 	}
 
@@ -601,8 +666,18 @@ func Temp[T ~string](parts ...T) Path {
 	return New(prepend(os.TempDir(), normalized)...)
 }
 
+// TempFile creates and opens a new temporary file under the platform's temp directory
+// with exclusive creation (O_CREATE|O_EXCL) and 0600 permissions.
 func TempFile[T ~string](parts ...T) (*os.File, error) {
-	return Temp(parts...).Create()
+	p := Temp(parts...)
+	if err := p.MakeParentDirIfNotExist(); err != nil {
+		return nil, fmt.Errorf("create parent directory for %s: %w", p, err)
+	}
+	f, err := os.OpenFile(string(p), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("create temp file %s: %w", p, err)
+	}
+	return f, nil
 }
 
 // TempDir creates new Path inside the platform's temporary directory. then creates the directory.

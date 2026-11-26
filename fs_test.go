@@ -1721,3 +1721,68 @@ func TestFileSystem(t *testing.T) {
 		}
 	})
 }
+
+func TestCopySelfPreservesSource(t *testing.T) {
+	tmpDir := New(t.TempDir())
+	src := tmpDir.Join("self.txt")
+	want := []byte("important data")
+	if err := src.WriteFile(want); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	if err := src.Copy(src); err != nil {
+		t.Fatalf("self-copy file: %v", err)
+	}
+	if err := src.Copy(tmpDir); err != nil {
+		t.Fatalf("self-copy into parent dir: %v", err)
+	}
+
+	got, err := src.ReadFile()
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("self-copy modified file: got %q, want %q", got, want)
+	}
+}
+
+func TestTotalSizeSymlinkCycle(t *testing.T) {
+	tmpDir := New(t.TempDir())
+	sub := tmpDir.Join("sub")
+	if err := sub.MkdirIfNotExist(); err != nil {
+		t.Fatalf("MkdirIfNotExist: %v", err)
+	}
+	f := sub.Join("a.txt")
+	if err := f.WriteFile([]byte("12345")); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	cycle := sub.Join("loop")
+	if err := os.Symlink(string(tmpDir), string(cycle)); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+
+	size, err := tmpDir.TotalSize()
+	if err != nil {
+		t.Fatalf("TotalSize: %v", err)
+	}
+	if size < 5 {
+		t.Errorf("expected TotalSize >= 5, got %d", size)
+	}
+}
+
+func TestTempFilePermissions(t *testing.T) {
+	f, err := TempFile("perm-*.txt")
+	if err != nil {
+		t.Fatalf("TempFile: %v", err)
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Errorf("expected 0600 permissions, got %o", info.Mode().Perm())
+	}
+}

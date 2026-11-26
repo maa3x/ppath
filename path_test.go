@@ -143,13 +143,15 @@ func TestIsChildOf(t *testing.T) {
 		expected bool
 	}{
 		{New("a/b/c"), New("a/b"), true},
-		{New("a/b/c"), New("a/b/c"), true},
+		{New("a/b/c"), New("a/b/c"), false},
 		{New("a/b/c"), New("a/b/c/d"), false},
 		{New("a/b/c"), New("a/b/x"), false},
 		{New("/a/b/c"), New("/a/b"), true},
-		{New("/a/b/c"), New("/a/b/c"), true},
+		{New("/a/b/c"), New("/a/b/c"), false},
 		{New("/a/b/c"), New("/a/b/c/d"), false},
 		{New("/a/b/c"), New("/a/b/x"), false},
+		{New("/foo/bar_baz"), New("/foo/bar"), false},
+		{New("..a"), New("."), true},
 	}
 
 	for _, test := range tests {
@@ -167,13 +169,14 @@ func TestIsParentOf(t *testing.T) {
 		expected bool
 	}{
 		{New("a/b"), New("a/b/c"), true},
-		{New("a/b/c"), New("a/b/c"), true},
+		{New("a/b/c"), New("a/b/c"), false},
 		{New("a/b/c/d"), New("a/b/c"), false},
 		{New("a/b/x"), New("a/b/c"), false},
 		{New("/a/b"), New("/a/b/c"), true},
-		{New("/a/b/c"), New("/a/b/c"), true},
+		{New("/a/b/c"), New("/a/b/c"), false},
 		{New("/a/b/c/d"), New("/a/b/c"), false},
 		{New("/a/b/x"), New("/a/b/c"), false},
+		{New("/foo/bar"), New("/foo/bar_baz"), false},
 	}
 
 	for _, test := range tests {
@@ -280,14 +283,36 @@ func TestHasExt(t *testing.T) {
 		{New("file.txt"), ".txt", true},
 		{New("file.txt"), "txt", true},
 		{New("file.pdf"), ".txt", false},
+		{New("file.txt"), "", false},
 		{New("file"), "", true},
 		{New("file.tar.gz"), ".gz", true},
+		{Path(".bashrc"), "bashrc", false},
 	}
 
 	for _, test := range tests {
 		result := test.path.HasExt(test.ext)
 		if result != test.expected {
 			t.Errorf("expected %v for path %s with ext %s, got %v", test.expected, test.path, test.ext, result)
+		}
+	}
+}
+
+func TestAddExt(t *testing.T) {
+	tests := []struct {
+		path     Path
+		ext      string
+		expected string
+	}{
+		{New("file"), "txt", "file.txt"},
+		{New("file"), ".txt", "file.txt"},
+		{New("file"), "", "file"},
+		{New("file"), ".", "file"},
+	}
+
+	for _, test := range tests {
+		result := test.path.AddExt(test.ext)
+		if result.String() != test.expected {
+			t.Errorf("expected %s for path %s with ext %s, got %s", test.expected, test.path, test.ext, result)
 		}
 	}
 }
@@ -363,14 +388,33 @@ func TestSegments(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		p := New("C:\\path\\to\\file")
 		segments := p.Segments()
-		if len(segments) != 1 {
-			t.Errorf("expected 1 segment on Windows, got %d", len(segments))
+		expected := []string{"C:", "path", "to", "file"}
+		if len(segments) != len(expected) {
+			t.Fatalf("expected %d segments on Windows, got %d (%v)", len(expected), len(segments), segments)
+		}
+		for i := range expected {
+			if segments[i] != expected[i] {
+				t.Errorf("segment %d: expected %q, got %q", i, expected[i], segments[i])
+			}
 		}
 	} else {
 		p := New("/usr/local/bin")
 		segments := p.Segments()
-		if len(segments) != 1 {
-			t.Errorf("expected 1 segment on Unix, got %d", len(segments))
+		expected := []string{"usr", "local", "bin"}
+		if len(segments) != len(expected) {
+			t.Fatalf("expected %d segments on Unix, got %d (%v)", len(expected), len(segments), segments)
+		}
+		for i := range expected {
+			if segments[i] != expected[i] {
+				t.Errorf("segment %d: expected %q, got %q", i, expected[i], segments[i])
+			}
+		}
+
+		if got := Path("").Segments(); len(got) != 0 {
+			t.Errorf("expected 0 segments for empty path, got %v", got)
+		}
+		if got := Path("/").Segments(); len(got) != 0 {
+			t.Errorf("expected 0 segments for root path, got %v", got)
 		}
 	}
 }
@@ -472,6 +516,7 @@ func TestQuery(t *testing.T) {
 		{New("/example/path/for/test"), ""},
 		{New("/example/path/for/test?"), ""},
 		{New("/example/path/for/test?foo="), "foo="},
+		{New("/example/path/for/test?a=1?2"), "a=1?2"},
 	}
 
 	for _, test := range tests {
@@ -513,6 +558,7 @@ func TestWithoutQuery(t *testing.T) {
 		{New("/example/path/for/test"), "/example/path/for/test"},
 		{New("/example/path/for/test?"), "/example/path/for/test"},
 		{New("/example/path/for/test?foo="), "/example/path/for/test"},
+		{New("/example/path/for/test?a=1?2"), "/example/path/for/test"},
 	}
 
 	for _, test := range tests {
