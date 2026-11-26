@@ -6,6 +6,8 @@ import (
 	"os"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func getTimes(path string) (created, modified, accessed time.Time) {
@@ -25,4 +27,13 @@ func getTimes(path string) (created, modified, accessed time.Time) {
 		}
 	}
 	return created, modified, accessed
+}
+
+func FileSystem[T ~string](dir T) (FileSystemType, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(string(dir), &st); err != nil {
+		return "", err
+	}
+
+	return parseFileSystemType(unix.ByteSliceToString(st.Fstypename[:])), nil
 }
