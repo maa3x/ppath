@@ -1,6 +1,7 @@
 package ppath
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -121,6 +122,7 @@ func TestBaseWithoutExt(t *testing.T) {
 		expected string
 	}{
 		{New("."), "."},
+		{New(".."), ".."},
 		{New("a", "b", "c.txt"), "c"},
 		{New("a", "b", "c.tar.gz"), "c.tar"},
 		{New("a", "b", "c"), "c"},
@@ -232,6 +234,34 @@ func TestIsEqual(t *testing.T) {
 			t.Errorf("expected relative and absolute paths to be equal")
 		}
 	})
+
+	t.Run("RelativeAndUncleanedAbsoluteSame", func(t *testing.T) {
+		wd, err := os.Getwd()
+		if err != nil {
+			t.Fatalf("os.Getwd: %v", err)
+		}
+		p1 := New("sub", "test.txt")
+		uncleaned := Path(wd + string(filepath.Separator) + "sub" + string(filepath.Separator) + ".." + string(filepath.Separator) + "sub" + string(filepath.Separator) + "test.txt")
+		if !p1.IsEqual(uncleaned) {
+			t.Errorf("expected %q and %q to be equal", p1, uncleaned)
+		}
+	})
+
+	t.Run("AbsCleansAbsolutePath", func(t *testing.T) {
+		base, err := Path(".").Abs()
+		if err != nil {
+			t.Fatalf("Abs: %v", err)
+		}
+		dirty := Path(string(base) + string(filepath.Separator) + "a" + string(filepath.Separator) + ".." + string(filepath.Separator) + "b")
+		got, err := dirty.Abs()
+		if err != nil {
+			t.Fatalf("dirty.Abs: %v", err)
+		}
+		want := base.Join("b")
+		if got != want {
+			t.Errorf("expected %q, got %q", want, got)
+		}
+	})
 }
 
 func TestHasPrefix(t *testing.T) {
@@ -287,6 +317,9 @@ func TestHasExt(t *testing.T) {
 		{New("file"), "", true},
 		{New("file.tar.gz"), ".gz", true},
 		{Path(".bashrc"), "bashrc", false},
+		{Path("."), ".", false},
+		{Path(".."), ".", false},
+		{Path(".."), "", true},
 	}
 
 	for _, test := range tests {
@@ -377,10 +410,11 @@ func TestClean(t *testing.T) {
 
 func TestTemp(t *testing.T) {
 	p := Temp[string]()
-	defer p.Remove()
-
 	if p.String() == "" {
-		t.Errorf("expected non-empty path")
+		t.Fatalf("expected non-empty path")
+	}
+	if !p.IsChildOf(os.TempDir()) {
+		t.Errorf("expected %q to be a strict child of %q", p, os.TempDir())
 	}
 }
 
@@ -416,6 +450,11 @@ func TestSegments(t *testing.T) {
 		if got := Path("/").Segments(); len(got) != 0 {
 			t.Errorf("expected 0 segments for root path, got %v", got)
 		}
+	}
+
+	slash := Path("a/b/c").Segments()
+	if len(slash) != 3 || slash[0] != "a" || slash[1] != "b" || slash[2] != "c" {
+		t.Errorf("expected [a b c] for slash path, got %v", slash)
 	}
 }
 

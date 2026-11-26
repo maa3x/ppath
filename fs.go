@@ -9,8 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/maa3x/errz"
@@ -31,6 +31,7 @@ const (
 func parseFileSystemType(name string) FileSystemType {
 	name = strings.ToLower(strings.TrimSpace(name))
 	name = strings.TrimPrefix(name, "fuse.")
+	name = strings.TrimPrefix(name, "fuseblk.")
 	switch name {
 	case "fat", "vfat", "fat12", "fat16", "fat32", "msdos", "msdosfs":
 		return FAT
@@ -56,15 +57,18 @@ func (p Path) FileSystem() (FileSystemType, error) {
 }
 
 func (p Path) Create() (*os.File, error) {
-	if p.IsExist() {
-		return nil, errz.E("already exists")
-	}
-
 	if err := p.MakeParentDirIfNotExist(); err != nil {
 		return nil, fmt.Errorf("create parent directory: %w", err)
 	}
 
-	return os.Create(string(p))
+	f, err := os.OpenFile(string(p), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return nil, errz.E("already exists", err)
+		}
+		return nil, err
+	}
+	return f, nil
 }
 
 func (p Path) Open() (*os.File, error) {
@@ -75,8 +79,10 @@ func (p Path) OpenFile(flag int, perm os.FileMode) (*os.File, error) {
 	if p.IsDir() {
 		return nil, errz.E("can not open a directory")
 	}
-	if err := p.MakeParentDirIfNotExist(); err != nil {
-		return nil, fmt.Errorf("create parent directory: %w", err)
+	if flag&os.O_CREATE != 0 {
+		if err := p.MakeParentDirIfNotExist(); err != nil {
+			return nil, fmt.Errorf("create parent directory: %w", err)
+		}
 	}
 	return os.OpenFile(string(p), flag, perm)
 }
@@ -90,19 +96,27 @@ func (p Path) Remove() error {
 }
 
 func (p Path) Truncate() error {
-	if p.IsRegular() {
+	fi, err := p.Stat()
+	if err != nil {
+		return errz.E("unsupported target", err)
+	}
+
+	if fi.Mode().IsRegular() {
 		if err := os.Truncate(string(p), 0); err != nil {
 			return errz.E("truncate file", err)
 		}
 		return nil
 	}
 
-	if p.IsDir() {
-		if err := p.Remove(); err != nil {
-			return errz.E(err, "delete directory")
+	if fi.IsDir() {
+		entries, err := os.ReadDir(string(p))
+		if err != nil {
+			return errz.E(err, "read directory")
 		}
-		if err := p.MkdirIfNotExist(); err != nil {
-			return errz.E("recreate directory", err)
+		for _, entry := range entries {
+			if err := os.RemoveAll(string(p.Join(entry.Name()))); err != nil {
+				return errz.E(err, "delete directory entry")
+			}
 		}
 		return nil
 	}
@@ -117,18 +131,139 @@ func (p Path) Rename[T ~string](n T) error {
 	return os.Rename(string(p), string(n))
 }
 
+func isSubdir(parent, child Path) bool {
+	absParent, err := parent.Abs()
+	if err != nil {
+		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(string(absParent)); err == nil {
+		absParent = Path(resolved)
+	}
+
+	absChild, err := child.Abs()
+	if err != nil {
+		return false
+	}
+	var suffix []string
+	cur := absChild
+	for {
+		if resolved, err := filepath.EvalSymlinks(string(cur)); err == nil {
+			cur = Path(resolved)
+			break
+		}
+		dir := cur.Dir()
+		if dir == cur {
+			break
+		}
+		suffix = append(suffix, string(cur.Base()))
+		cur = dir
+	}
+	slices.Reverse(suffix)
+	resolvedChild := cur.Join(suffix...)
+	return resolvedChild.IsChildOf(absParent)
+}
+
+func copyFile(src, dst Path, perm os.FileMode) (retErr error) {
+	srcFile, err := src.Open()
+	if err != nil {
+		return fmt.Errorf("open source file %s: %w", src, err)
+	}
+	defer srcFile.Close()
+
+	if perm == 0 {
+		srcInfo, err := srcFile.Stat()
+		if err != nil {
+			return fmt.Errorf("stat source file %s: %w", src, err)
+		}
+		perm = srcInfo.Mode().Perm()
+	}
+
+	f, err := dst.OpenFile(os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return fmt.Errorf("open destination file %s: %w", dst, err)
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close destination file %s: %w", dst, closeErr)
+		}
+	}()
+
+	if err := f.Chmod(perm); err != nil {
+		return fmt.Errorf("chmod destination file %s: %w", dst, err)
+	}
+	if _, err := io.Copy(f, srcFile); err != nil {
+		return fmt.Errorf("copy %s to %s: %w", src, dst, err)
+	}
+	return nil
+}
+
 // Copy copies a file or directory from p to dst.
 // If p and dst refer to the same file or directory, Copy is a no-op.
-func (p Path) Copy[T ~string](dst T) (retErr error) {
+func (p Path) Copy[T ~string](dst T) error {
+	srcInfo, err := p.Stat()
+	if err != nil {
+		return fmt.Errorf("stat source %s: %w", p, err)
+	}
+
 	dp := Path(dst)
-	if p.IsDir() {
+	if srcInfo.IsDir() {
 		if p.SameFile(dp) {
 			return nil
 		}
-		if err := dp.MkdirIfNotExist(); err != nil {
+		if isSubdir(p, dp) {
+			return fmt.Errorf("cannot copy directory %s into its own subdirectory %s", p, dp)
+		}
+		if dpInfo, err := dp.Stat(); err == nil && !dpInfo.IsDir() {
+			return errz.E("destination exists and is not a directory")
+		}
+		if err := os.MkdirAll(string(dp), srcInfo.Mode().Perm()); err != nil {
 			return fmt.Errorf("create destination directory %s: %w", dp, err)
 		}
-		if err := os.CopyFS(string(dp), os.DirFS(string(p))); err != nil {
+
+		walkRoot := p
+		if p.IsSymlink() {
+			if resolved, err := filepath.EvalSymlinks(string(p)); err == nil {
+				walkRoot = Path(resolved)
+			}
+		}
+
+		err := filepath.WalkDir(string(walkRoot), func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if path == string(walkRoot) {
+				return nil
+			}
+			rel, err := walkRoot.Rel(path)
+			if err != nil {
+				return err
+			}
+			target := dp.Join(rel)
+
+			if d.Type()&fs.ModeSymlink != 0 {
+				linkTarget, err := os.Readlink(path)
+				if err != nil {
+					return err
+				}
+				if err := os.Remove(string(target)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
+				return os.Symlink(linkTarget, string(target))
+			}
+
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return os.MkdirAll(string(target), info.Mode().Perm())
+			}
+			if d.Type().IsRegular() {
+				return copyFile(Path(path), target, info.Mode().Perm())
+			}
+			return nil
+		})
+		if err != nil {
 			return fmt.Errorf("copy directory %s to %s: %w", p, dp, err)
 		}
 		return nil
@@ -140,31 +275,7 @@ func (p Path) Copy[T ~string](dst T) (retErr error) {
 	if p.SameFile(dp) {
 		return nil
 	}
-
-	src, err := p.Open()
-	if err != nil {
-		return fmt.Errorf("open source file %s: %w", p, err)
-	}
-	defer src.Close()
-
-	if err = dp.MakeParentDirIfNotExist(); err != nil {
-		return fmt.Errorf("create parent directory for %s: %w", dp, err)
-	}
-
-	f, err := dp.OpenFile(os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return fmt.Errorf("open destination file %s: %w", dp, err)
-	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil && retErr == nil {
-			retErr = fmt.Errorf("close destination file %s: %w", dp, closeErr)
-		}
-	}()
-
-	if _, err = io.Copy(f, src); err != nil {
-		return fmt.Errorf("copy %s to %s: %w", p, dp, err)
-	}
-	return nil
+	return copyFile(p, dp, srcInfo.Mode().Perm())
 }
 
 // MergeMove moves a file or directory from path p to dst.
@@ -173,33 +284,42 @@ func (p Path) Copy[T ~string](dst T) (retErr error) {
 //   - If p is a file and dst is a file: replaces dst with p
 //   - If p is a directory and dst is a directory: recursively merges contents
 func (p Path) MergeMove[T ~string](dst T) error {
-	if !p.Exists() {
-		return errz.E("source file does not exist")
+	srcInfo, err := os.Lstat(string(p))
+	if err != nil {
+		return errz.E(err, "source file does not exist")
 	}
 
 	dstP := Path(dst)
-	if !dstP.Exists() {
-		if err := dstP.MakeParentDirIfNotExist(); err != nil {
-			return errz.E(err, "create parent directory")
+	dstInfo, dstErr := os.Lstat(string(dstP))
+	if errors.Is(dstErr, fs.ErrNotExist) {
+		if srcInfo.IsDir() && isSubdir(p, dstP) {
+			return errz.E("cannot move directory into its own subdirectory")
 		}
-		if err := os.Rename(string(p), string(dstP)); err != nil {
-			return errz.E(err, "rename file")
-		}
+		return moveEntry(p, dstP, srcInfo)
+	}
+	if dstErr != nil {
+		return errz.E(dstErr, "stat destination")
+	}
+
+	if os.SameFile(srcInfo, dstInfo) {
 		return nil
 	}
 
-	if p.IsRegular() {
-		return p.mergeMoveRegular(dstP)
+	if srcInfo.Mode().IsRegular() || srcInfo.Mode()&fs.ModeSymlink != 0 {
+		return p.mergeMoveEntry(dstP, srcInfo, dstInfo)
 	}
 
-	if !p.IsDir() {
-		return errz.E("source must be a regular file or directory")
+	if !srcInfo.IsDir() {
+		return errz.E("source must be a regular file, symlink, or directory")
 	}
-	if !dstP.IsDir() {
+	if !dstInfo.IsDir() {
 		return errz.E("destination is not a directory")
 	}
+	if isSubdir(p, dstP) {
+		return errz.E("cannot move directory into its own subdirectory")
+	}
 
-	entries, err := p.ReadDir()
+	entries, err := os.ReadDir(string(p))
 	if err != nil {
 		return errz.E(err, "reading directory entries")
 	}
@@ -212,46 +332,125 @@ func (p Path) MergeMove[T ~string](dst T) error {
 		}
 	}
 
-	return p.Remove()
+	return os.Remove(string(p))
 }
 
-func (p Path) mergeMoveRegular(dstP Path) error {
-	if dstP.IsDir() {
-		dstP = dstP.Join(p.Base())
-		if err := os.Rename(string(p), string(dstP)); err != nil {
-			return errz.E(err, "rename file")
+func moveEntry(src, dst Path, srcInfo fs.FileInfo) error {
+	if err := dst.MakeParentDirIfNotExist(); err != nil {
+		return errz.E(err, "create parent directory")
+	}
+	err := os.Rename(string(src), string(dst))
+	if err == nil {
+		return nil
+	}
+	if !isCrossDeviceErr(err) {
+		return errz.E(err, "rename file")
+	}
+
+	if srcInfo.Mode()&fs.ModeSymlink != 0 {
+		target, err := os.Readlink(string(src))
+		if err != nil {
+			return errz.E(err, "read symlink")
+		}
+		if err := os.Symlink(target, string(dst)); err != nil {
+			return errz.E(err, "create symlink")
+		}
+		if err := os.Remove(string(src)); err != nil {
+			return errz.E(err, "remove source symlink")
 		}
 		return nil
 	}
-	if !dstP.IsRegular() {
+
+	if err := src.Copy(dst); err != nil {
+		return errz.E(err, "cross-device copy")
+	}
+	if err := src.Remove(); err != nil {
+		return errz.E(err, "remove source")
+	}
+	return nil
+}
+
+func (p Path) mergeMoveEntry(dstP Path, srcInfo, dstInfo fs.FileInfo) error {
+	if dstInfo.IsDir() {
+		return p.MergeMove(dstP.Join(p.Base()))
+	}
+	if !dstInfo.Mode().IsRegular() && dstInfo.Mode()&fs.ModeSymlink == 0 {
 		return errz.E("destination is not a regular file")
 	}
 
-	if err := dstP.Remove(); err != nil {
-		return errz.E(err, "delete old file")
+	err := os.Rename(string(p), string(dstP))
+	if err == nil {
+		return nil
 	}
-	if err := os.Rename(string(p), string(dstP)); err != nil {
+	if !isCrossDeviceErr(err) {
 		return errz.E(err, "rename file")
+	}
+
+	tmp := dstP.Dir().Join(applyMask(".mergemove-*"))
+	if srcInfo.Mode()&fs.ModeSymlink != 0 {
+		target, err := os.Readlink(string(p))
+		if err != nil {
+			return errz.E(err, "read symlink")
+		}
+		if err := os.Symlink(target, string(tmp)); err != nil {
+			return errz.E(err, "stage symlink")
+		}
+	} else {
+		if err := copyFile(p, tmp, srcInfo.Mode().Perm()); err != nil {
+			_ = tmp.Remove()
+			return errz.E(err, "stage file")
+		}
+	}
+
+	if err := os.Rename(string(tmp), string(dstP)); err != nil {
+		_ = tmp.Remove()
+		return errz.E(err, "replace destination")
+	}
+	if err := os.Remove(string(p)); err != nil {
+		return errz.E(err, "remove source")
 	}
 	return nil
 }
 
 // Move moves a file or directory from p to dst, falling back to Copy+Remove on cross-device (EXDEV) errors.
 func (p Path) Move[T ~string](dst T) error {
-	if !p.IsExist() {
+	srcInfo, err := os.Lstat(string(p))
+	if err != nil {
 		return errz.E("source file does not exist: " + string(p))
 	}
 
-	if err := Path(dst).MakeParentDirIfNotExist(); err != nil {
+	dstP := Path(dst)
+	if dstInfo, err := os.Lstat(string(dstP)); err == nil && os.SameFile(srcInfo, dstInfo) {
+		return nil
+	}
+	if srcInfo.IsDir() && isSubdir(p, dstP) {
+		return fmt.Errorf("cannot move directory %s into its own subdirectory %s", p, dstP)
+	}
+
+	if err := dstP.MakeParentDirIfNotExist(); err != nil {
 		return fmt.Errorf("make parent directory for %s: %w", dst, err)
 	}
 
-	err := p.Rename(string(dst))
+	err = os.Rename(string(p), string(dstP))
 	if err == nil {
 		return nil
 	}
-	if !errors.Is(err, syscall.EXDEV) {
+	if !isCrossDeviceErr(err) {
 		return fmt.Errorf("move %s to %s: %w", p, dst, err)
+	}
+
+	if srcInfo.Mode()&fs.ModeSymlink != 0 {
+		target, err := os.Readlink(string(p))
+		if err != nil {
+			return fmt.Errorf("read symlink %s: %w", p, err)
+		}
+		if err := os.Symlink(target, string(dstP)); err != nil {
+			return fmt.Errorf("create symlink %s: %w", dstP, err)
+		}
+		if err := os.Remove(string(p)); err != nil {
+			return fmt.Errorf("remove source symlink %s: %w", p, err)
+		}
+		return nil
 	}
 
 	if err := p.Copy(dst); err != nil {
@@ -330,7 +529,11 @@ func (p Path) ReadFromPath[T ~string](src T) (int64, error) {
 }
 
 func (p Path) ReadDir() ([]fs.DirEntry, error) {
-	if !p.IsDir() {
+	fi, err := p.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("read directory: %w", err)
+	}
+	if !fi.IsDir() {
 		return nil, errz.E("not a directory")
 	}
 
@@ -388,17 +591,26 @@ func (p Path) WriteTo(w io.Writer) (int64, error) {
 
 // WriteToPath creates target and writes the contents of p to it.
 func (p Path) WriteToPath[T ~string](target T) (retErr error) {
+	src, err := p.Open()
+	if err != nil {
+		return fmt.Errorf("open source %s: %w", p, err)
+	}
+	defer src.Close()
+
 	f, err := Path(target).Create()
 	if err != nil {
 		return fmt.Errorf("create target %s: %w", target, err)
 	}
 	defer func() {
-		if err := f.Close(); err != nil && retErr == nil {
-			retErr = fmt.Errorf("close target %s: %w", target, err)
+		if closeErr := f.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close target %s: %w", target, closeErr)
+		}
+		if retErr != nil {
+			_ = Path(target).Remove()
 		}
 	}()
 
-	if _, err := p.WriteTo(f); err != nil {
+	if _, err := src.WriteTo(f); err != nil {
 		return fmt.Errorf("write %s to %s: %w", p, target, err)
 	}
 	return nil
@@ -616,30 +828,32 @@ func (p Path) IsWritable() bool {
 }
 
 func (p Path) IsEmpty() bool {
-	if p.DoesNotExist() {
+	fi, err := p.Stat()
+	if errors.Is(err, fs.ErrNotExist) {
 		return true
 	}
+	if err != nil {
+		return false
+	}
 
-	if p.IsDir() {
-		entries, err := p.ReadDir()
+	if fi.IsDir() {
+		entries, err := os.ReadDir(string(p))
 		if err != nil {
 			return false
 		}
 		return len(entries) == 0
 	}
 
-	size, err := p.Size()
-	if err != nil {
-		return false
-	}
-	return size == 0
+	return fi.Size() == 0
 }
 
 const base32alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
 func applyMask(in string) string {
-	if strings.ContainsRune(in, os.PathSeparator) {
-		in = strings.ReplaceAll(in, string(os.PathSeparator), "_")
+	in = strings.ReplaceAll(in, string(os.PathSeparator), "_")
+	in = strings.ReplaceAll(in, "/", "_")
+	if in == "." || in == ".." {
+		in = "_"
 	}
 
 	before, after, found := strings.CutLast(in, "*")
@@ -648,41 +862,98 @@ func applyMask(in string) string {
 	}
 
 	mask := make([]byte, 10)
-	rand.Read(mask)
+	_, _ = rand.Read(mask)
 	for i := range mask {
 		mask[i] = base32alphabet[mask[i]%32]
 	}
 	return before + string(mask) + after
 }
 
+func tempParts[T ~string](parts []T) []string {
+	normalized := make([]string, 0, len(parts))
+	for i := range parts {
+		if s := string(parts[i]); s != "" {
+			normalized = append(normalized, applyMask(s))
+		}
+	}
+	if len(normalized) == 0 {
+		normalized = append(normalized, applyMask("*"))
+	}
+	return normalized
+}
+
+func hasWildcard[T ~string](parts []T) bool {
+	hasNonEmpty := false
+	for i := range parts {
+		s := string(parts[i])
+		if s == "" {
+			continue
+		}
+		hasNonEmpty = true
+		if strings.Contains(s, "*") {
+			return true
+		}
+	}
+	return !hasNonEmpty
+}
+
 // Temp creates new Path with platform's temp directory as prefix.
 // If a part includes a "*", a random string replaces the last "*".
 func Temp[T ~string](parts ...T) Path {
-	normalized := make([]string, len(parts))
-	for i := range parts {
-		normalized[i] = applyMask(string(parts[i]))
-	}
+	return New(prepend(os.TempDir(), tempParts(parts))...)
+}
 
-	return New(prepend(os.TempDir(), normalized)...)
+func ensureTempParent(p Path) error {
+	parent := p.Dir()
+	if parent == Path(os.TempDir()).Clean() {
+		return nil
+	}
+	return os.MkdirAll(string(parent), 0o700)
 }
 
 // TempFile creates and opens a new temporary file under the platform's temp directory
 // with exclusive creation (O_CREATE|O_EXCL) and 0600 permissions.
 func TempFile[T ~string](parts ...T) (*os.File, error) {
-	p := Temp(parts...)
-	if err := p.MakeParentDirIfNotExist(); err != nil {
-		return nil, fmt.Errorf("create parent directory for %s: %w", p, err)
+	attempts := 1
+	if hasWildcard(parts) {
+		attempts = 10
 	}
-	f, err := os.OpenFile(string(p), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
+	for i := range attempts {
+		p := Temp(parts...)
+		if err := ensureTempParent(p); err != nil {
+			return nil, fmt.Errorf("create parent directory for %s: %w", p, err)
+		}
+		f, err := os.OpenFile(string(p), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			return f, nil
+		}
+		if errors.Is(err, fs.ErrExist) && i < attempts-1 {
+			continue
+		}
 		return nil, fmt.Errorf("create temp file %s: %w", p, err)
 	}
-	return f, nil
+	return nil, errz.E("create temp file: exhausted attempts")
 }
 
-// TempDir creates new Path inside the platform's temporary directory. then creates the directory.
+// TempDir creates new Path inside the platform's temporary directory, then creates the directory.
 func TempDir[T ~string](parts ...T) (Path, error) {
-	p := Temp(parts...)
-	err := p.MkdirIfNotExist()
-	return p, err
+	attempts := 1
+	if hasWildcard(parts) {
+		attempts = 10
+	}
+	for i := range attempts {
+		p := Temp(parts...)
+		if err := ensureTempParent(p); err != nil {
+			return "", fmt.Errorf("create parent directory for %s: %w", p, err)
+		}
+		err := os.Mkdir(string(p), 0o700)
+		if err == nil {
+			return p, nil
+		}
+		if errors.Is(err, fs.ErrExist) && i < attempts-1 {
+			continue
+		}
+		return "", fmt.Errorf("create temp dir %s: %w", p, err)
+	}
+	return "", errz.E("create temp dir: exhausted attempts")
 }

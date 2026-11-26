@@ -3,49 +3,47 @@
 package ppath
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
 )
 
-func getTimes(path string) (created, modified, accessed time.Time) {
-	handle, err := openHandle(path)
-	if err != nil {
-		return created, modified, accessed
-	}
-	defer windows.CloseHandle(handle)
-
-	var cTime, aTime, wTime windows.Filetime
-	err = windows.GetFileTime(handle, &cTime, &aTime, &wTime)
-	if err != nil {
-		return created, modified, accessed
-	}
-	return time.Unix(0, cTime.Nanoseconds()), time.Unix(0, wTime.Nanoseconds()), time.Unix(0, aTime.Nanoseconds())
+func isCrossDeviceErr(err error) bool {
+	return errors.Is(err, windows.ERROR_NOT_SAME_DEVICE)
 }
 
-func openHandle(path string) (windows.Handle, error) {
-	pointer, err := windows.UTF16PtrFromString(path)
+func getTimes(path string) (created, modified, accessed time.Time) {
+	info, err := os.Stat(path)
 	if err != nil {
-		return 0, err
+		return created, modified, accessed
 	}
-	return windows.CreateFile(
-		pointer,
-		windows.GENERIC_READ,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil,
-		windows.OPEN_EXISTING,
-		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_BACKUP_SEMANTICS,
-		0,
-	)
+	modified = info.ModTime()
+	created = modified
+	if data, ok := info.Sys().(*syscall.Win32FileAttributeData); ok {
+		created = time.Unix(0, data.CreationTime.Nanoseconds())
+		modified = time.Unix(0, data.LastWriteTime.Nanoseconds())
+		accessed = time.Unix(0, data.LastAccessTime.Nanoseconds())
+	}
+	return created, modified, accessed
 }
 
 func diskUsage(path string) (Usage, error) {
-	ptr, err := windows.UTF16PtrFromString(path)
+	fi, err := os.Stat(path)
 	if err != nil {
-		return Usage{}, fmt.Errorf("encode path %s: %w", path, err)
+		return Usage{}, fmt.Errorf("stat %s: %w", path, err)
+	}
+	dir := path
+	if !fi.IsDir() {
+		dir = filepath.Dir(path)
+	}
+	ptr, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return Usage{}, fmt.Errorf("encode path %s: %w", dir, err)
 	}
 
 	var freeBytesAvailable, totalNumberOfBytes, totalNumberOfFreeBytes uint64

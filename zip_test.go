@@ -254,4 +254,31 @@ func TestWriteZipArchive(t *testing.T) {
 			t.Errorf("expected symlink target %q, got %q", target.String(), string(got))
 		}
 	})
+
+	t.Run("top-level symlink to directory archives contents", func(t *testing.T) {
+		tempDir := t.TempDir()
+		realDir := New(tempDir, "real_dir")
+		if err := realDir.Join("inside.txt").WriteFile([]byte("hello")); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		symDir := New(tempDir, "sym_dir")
+		if err := os.Symlink(realDir.String(), symDir.String()); err != nil {
+			t.Skipf("symlink not supported: %v", err)
+		}
+
+		zipDst := New(tempDir, "sym_root.zip")
+		if err := symDir.WriteZipArchive(zipDst); err != nil {
+			t.Fatalf("WriteZipArchive: %v", err)
+		}
+
+		r, err := zip.OpenReader(zipDst.String())
+		if err != nil {
+			t.Fatalf("zip.OpenReader: %v", err)
+		}
+		defer r.Close()
+
+		if len(r.File) != 1 || r.File[0].Name != "inside.txt" {
+			t.Fatalf("expected [inside.txt], got %d entries", len(r.File))
+		}
+	})
 }

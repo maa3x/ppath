@@ -2,6 +2,7 @@ package ppath
 
 import (
 	"bytes"
+	"errors"
 	"io/fs"
 	"log"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -63,7 +65,7 @@ func TestIsDev(t *testing.T) {
 }
 
 func TestIsExist(t *testing.T) {
-	p := New("testfile.txt")
+	p := New(t.TempDir(), "testfile.txt")
 	if err := p.WriteFile([]byte("test")); err != nil {
 		t.Errorf("WriteFile: %v", err)
 	}
@@ -375,6 +377,9 @@ func TestIsWritable(t *testing.T) {
 	})
 
 	t.Run("NonWritableFile", func(t *testing.T) {
+		if runtime.GOOS != "windows" && os.Geteuid() == 0 {
+			t.Skip("skipping permission test as root")
+		}
 		p := New("nonwritablefile.txt")
 		if err := p.WriteFile(testContent); err != nil {
 			t.Fatalf("WriteFile: %v", err)
@@ -403,6 +408,12 @@ func TestIsWritable(t *testing.T) {
 	})
 
 	t.Run("NonWritableDirectory", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("chmod does not restrict directory writes on Windows")
+		}
+		if os.Geteuid() == 0 {
+			t.Skip("skipping permission test as root")
+		}
 		p := New("nonwritabledir")
 		if err := p.MkdirIfNotExist(); err != nil {
 			t.Fatalf("MkdirIfNotExist: %v", err)
@@ -1500,12 +1511,14 @@ func TestTempFile(t *testing.T) {
 }
 
 func TestTempDir(t *testing.T) {
-	p, err := TempDir("subdir", "nested")
+	p, err := TempDir("subdir-*", "nested")
 	if err != nil {
-		t.Errorf("failed to create temp directory: %v", err)
+		t.Fatalf("failed to create temp directory: %v", err)
 	}
-	if !p.Contains("subdir") {
-		t.Errorf("expected path to contain 'subdir'")
+	defer p.Dir().Remove()
+
+	if !p.Contains("subdir-") {
+		t.Errorf("expected path to contain 'subdir-'")
 	}
 	if !p.Contains("nested") {
 		t.Errorf("expected path to contain 'nested'")
@@ -1652,6 +1665,9 @@ func TestParseFileSystemType(t *testing.T) {
 		{"ntfs3", NTFS},
 		{"ntfs-3g", NTFS},
 		{"fuse.ntfs-3g", NTFS},
+		{"fuseblk.ntfs-3g", NTFS},
+		{"fuseblk.ntfs", NTFS},
+		{"fuseblk.exfat", ExFAT},
 		{"hfs", HFS},
 		{"hfs+", HFS},
 		{"hfsplus", HFS},
@@ -1784,5 +1800,393 @@ func TestTempFilePermissions(t *testing.T) {
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Errorf("expected 0600 permissions, got %o", info.Mode().Perm())
+	}
+}
+
+func TestTempSecurityAndDefaults(t *testing.T) {
+	t.Run("empty args produce unique child of TempDir", func(t *testing.T) {
+		f, err := TempFile[string]()
+		if err != nil {
+			t.Fatalf("TempFile(): %v", err)
+		}
+		name := Path(f.Name())
+		f.Close()
+		defer name.Remove()
+
+		if !name.IsChildOf(os.TempDir()) {
+			t.Errorf("expected %q inside %q", name, os.TempDir())
+		}
+
+		d, err := TempDir[string]()
+		if err != nil {
+			t.Fatalf("TempDir(): %v", err)
+		}
+		defer d.Remove()
+
+		if !d.IsChildOf(os.TempDir()) {
+			t.Errorf("expected %q inside %q", d, os.TempDir())
+		}
+		if runtime.GOOS != "windows" {
+			info, err := d.Stat()
+			if err != nil {
+				t.Fatalf("Stat: %v", err)
+			}
+			if info.Mode().Perm() != 0o700 {
+				t.Errorf("expected 0700 dir permissions, got %o", info.Mode().Perm())
+			}
+		}
+	})
+
+	t.Run("traversal segments sanitized", func(t *testing.T) {
+		p := Temp("..", "a/b", "c\\d")
+		if !p.IsChildOf(os.TempDir()) {
+			t.Errorf("expected %q to remain inside %q", p, os.TempDir())
+		}
+	})
+
+	t.Run("TempDir fails on fixed collision", func(t *testing.T) {
+		name := "fixed-collision-" + applyMask("*")
+		p, err := TempDir(name)
+		if err != nil {
+			t.Fatalf("first TempDir: %v", err)
+		}
+		defer p.Remove()
+
+		if _, err := TempDir(name); err == nil {
+			t.Error("expected error on existing fixed TempDir")
+		}
+	})
+}
+
+func TestOpenDoesNotCreateParentDirs(t *testing.T) {
+	tmp := New(t.TempDir())
+	parent := tmp.Join("nonexistent_parent")
+	missing := parent.Join("file.txt")
+
+	if _, err := missing.Open(); err == nil {
+		t.Fatal("expected Open on missing file to fail")
+	}
+	if parent.Exists() {
+		t.Error("Open created missing parent directory")
+	}
+
+	if _, err := missing.OpenFile(os.O_RDONLY, 0); err == nil {
+		t.Fatal("expected OpenFile(O_RDONLY) on missing file to fail")
+	}
+	if parent.Exists() {
+		t.Error("OpenFile(O_RDONLY) created missing parent directory")
+	}
+}
+
+func TestCreateAtomicAndBrokenSymlink(t *testing.T) {
+	t.Run("rejects broken symlink without creating target", func(t *testing.T) {
+		tmp := New(t.TempDir())
+		target := tmp.Join("dangling_target.txt")
+		link := tmp.Join("dangling_link.txt")
+		if err := os.Symlink(target.String(), link.String()); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+
+		if _, err := link.Create(); err == nil {
+			t.Fatal("expected Create on broken symlink to fail")
+		}
+		if target.Exists() {
+			t.Error("Create created the target of a broken symlink")
+		}
+	})
+
+	t.Run("concurrent exclusive create allows only one winner", func(t *testing.T) {
+		tmp := New(t.TempDir())
+		p := tmp.Join("race.txt")
+		const workers = 8
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				f, err := p.Create()
+				if err == nil {
+					f.Close()
+				}
+				errs <- err
+			}()
+		}
+		wg.Wait()
+		close(errs)
+
+		successes := 0
+		for err := range errs {
+			if err == nil {
+				successes++
+			}
+		}
+		if successes != 1 {
+			t.Errorf("expected exactly 1 Create winner, got %d", successes)
+		}
+	})
+}
+
+func TestTruncatePreservesDirAndSymlink(t *testing.T) {
+	tmp := New(t.TempDir())
+	dir := tmp.Join("dir")
+	if err := os.Mkdir(dir.String(), 0o700); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if err := dir.Join("child.txt").WriteFile([]byte("abc")); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	beforeInfo, err := dir.Stat()
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+
+	if err := dir.Truncate(); err != nil {
+		t.Fatalf("Truncate: %v", err)
+	}
+	afterInfo, err := dir.Stat()
+	if err != nil {
+		t.Fatalf("Stat after: %v", err)
+	}
+	if !os.SameFile(beforeInfo, afterInfo) {
+		t.Error("Truncate replaced directory inode instead of clearing in place")
+	}
+	if runtime.GOOS != "windows" && afterInfo.Mode().Perm() != 0o700 {
+		t.Errorf("expected 0700 perms preserved, got %o", afterInfo.Mode().Perm())
+	}
+	if !dir.IsEmpty() {
+		t.Error("expected directory to be empty after Truncate")
+	}
+
+	// Symlink to directory should remain a symlink and empty target contents.
+	targetDir := tmp.Join("target_dir")
+	if err := targetDir.MkdirIfNotExist(); err != nil {
+		t.Fatalf("MkdirIfNotExist: %v", err)
+	}
+	if err := targetDir.Join("x.txt").WriteFile([]byte("x")); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	sym := tmp.Join("sym_dir")
+	if err := os.Symlink(targetDir.String(), sym.String()); err != nil {
+		t.Skipf("symlinks not supported: %v", err)
+	}
+	if err := sym.Truncate(); err != nil {
+		t.Fatalf("sym.Truncate: %v", err)
+	}
+	if !sym.IsSymlink() {
+		t.Error("expected symlink to remain a symlink after Truncate")
+	}
+	if !targetDir.IsEmpty() {
+		t.Error("expected symlink target directory to be empty")
+	}
+}
+
+func TestCopyRegressions(t *testing.T) {
+	t.Run("rejects copying directory into own subdirectory", func(t *testing.T) {
+		tmp := New(t.TempDir())
+		src := tmp.Join("src")
+		if err := src.Join("a.txt").WriteFile([]byte("a")); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := src.Copy(src.Join("sub")); err == nil {
+			t.Error("expected error copying directory into its own subdirectory")
+		}
+	})
+
+	t.Run("overwrites existing files in directory copy and preserves permissions", func(t *testing.T) {
+		tmp := New(t.TempDir())
+		src := tmp.Join("src")
+		dst := tmp.Join("dst")
+		srcFile := src.Join("script.sh")
+		if err := srcFile.WriteFile([]byte("new")); err != nil {
+			t.Fatalf("WriteFile src: %v", err)
+		}
+		if err := os.Chmod(srcFile.String(), 0o755); err != nil {
+			t.Fatalf("Chmod: %v", err)
+		}
+		dstFile := dst.Join("script.sh")
+		if err := dstFile.WriteFile([]byte("old")); err != nil {
+			t.Fatalf("WriteFile dst: %v", err)
+		}
+
+		if err := src.Copy(dst); err != nil {
+			t.Fatalf("Copy: %v", err)
+		}
+		got, err := dstFile.ReadFile()
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if string(got) != "new" {
+			t.Errorf("expected overwritten content 'new', got %q", got)
+		}
+		if runtime.GOOS != "windows" {
+			info, err := dstFile.Stat()
+			if err != nil {
+				t.Fatalf("Stat: %v", err)
+			}
+			if info.Mode().Perm() != 0o755 {
+				t.Errorf("expected 0755 permissions, got %o", info.Mode().Perm())
+			}
+		}
+	})
+}
+
+func TestMergeMoveRegressions(t *testing.T) {
+	t.Run("self-move file is a no-op", func(t *testing.T) {
+		tmp := New(t.TempDir())
+		f := tmp.Join("f.txt")
+		if err := f.WriteFile([]byte("keep")); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := f.MergeMove(f); err != nil {
+			t.Fatalf("MergeMove self: %v", err)
+		}
+		if err := f.MergeMove(tmp); err != nil {
+			t.Fatalf("MergeMove into own parent: %v", err)
+		}
+		got, err := f.ReadFile()
+		if err != nil || string(got) != "keep" {
+			t.Fatalf("self MergeMove corrupted file: got %q, err=%v", got, err)
+		}
+	})
+
+	t.Run("self-move directory is a no-op", func(t *testing.T) {
+		tmp := New(t.TempDir())
+		d := tmp.Join("d")
+		f := d.Join("f.txt")
+		if err := f.WriteFile([]byte("keep")); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := d.MergeMove(d); err != nil {
+			t.Fatalf("MergeMove dir self: %v", err)
+		}
+		alias := d.Join("..", "d")
+		if err := d.MergeMove(alias); err != nil {
+			t.Fatalf("MergeMove dir alias: %v", err)
+		}
+		got, err := f.ReadFile()
+		if err != nil || string(got) != "keep" {
+			t.Fatalf("self MergeMove corrupted dir: got %q, err=%v", got, err)
+		}
+	})
+
+	t.Run("dir into own subdir fails without partial move", func(t *testing.T) {
+		tmp := New(t.TempDir())
+		d := tmp.Join("d")
+		sibling := d.Join("a.txt")
+		sub := d.Join("sub")
+		if err := sibling.WriteFile([]byte("a")); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		if err := sub.MkdirIfNotExist(); err != nil {
+			t.Fatalf("MkdirIfNotExist: %v", err)
+		}
+		if err := d.MergeMove(sub); err == nil {
+			t.Fatal("expected error moving directory into its own subdirectory")
+		}
+		if !sibling.Exists() {
+			t.Error("sibling file was moved despite invalid target")
+		}
+	})
+
+	t.Run("dir with broken symlink merges cleanly", func(t *testing.T) {
+		tmp := New(t.TempDir())
+		src := tmp.Join("src")
+		dst := tmp.Join("dst")
+		if err := src.MkdirIfNotExist(); err != nil {
+			t.Fatalf("MkdirIfNotExist: %v", err)
+		}
+		if err := dst.MkdirIfNotExist(); err != nil {
+			t.Fatalf("MkdirIfNotExist: %v", err)
+		}
+		link := src.Join("broken")
+		if err := os.Symlink("does-not-exist", link.String()); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+		if err := src.MergeMove(dst); err != nil {
+			t.Fatalf("MergeMove: %v", err)
+		}
+		if !dst.Join("broken").IsSymlink() {
+			t.Error("expected broken symlink to be moved into dst")
+		}
+	})
+
+	t.Run("symlink to directory moves as symlink", func(t *testing.T) {
+		tmp := New(t.TempDir())
+		target := tmp.Join("target")
+		if err := target.Join("keep.txt").WriteFile([]byte("stay")); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		sym := tmp.Join("sym")
+		if err := os.Symlink(target.String(), sym.String()); err != nil {
+			t.Skipf("symlinks not supported: %v", err)
+		}
+		dst := tmp.Join("dst")
+		if err := dst.MkdirIfNotExist(); err != nil {
+			t.Fatalf("MkdirIfNotExist: %v", err)
+		}
+		if err := sym.MergeMove(dst); err != nil {
+			t.Fatalf("MergeMove: %v", err)
+		}
+		if !dst.Join("sym").IsSymlink() {
+			t.Error("expected moved entry to remain a symlink")
+		}
+		if !target.Join("keep.txt").Exists() {
+			t.Error("target directory contents should not have been moved")
+		}
+	})
+}
+
+func TestMoveBrokenSymlink(t *testing.T) {
+	tmp := New(t.TempDir())
+	src := tmp.Join("broken")
+	dst := tmp.Join("moved_broken")
+	if err := os.Symlink("missing-target", src.String()); err != nil {
+		t.Skipf("symlinks not supported: %v", err)
+	}
+	if err := src.Move(dst); err != nil {
+		t.Fatalf("Move broken symlink: %v", err)
+	}
+	if src.IsSymlink() {
+		t.Error("source symlink should no longer exist")
+	}
+	if !dst.IsSymlink() {
+		t.Error("destination symlink should exist")
+	}
+}
+
+func TestWriteToPathNoOrphanOnError(t *testing.T) {
+	tmp := New(t.TempDir())
+	missing := tmp.Join("missing.txt")
+	target := tmp.Join("out.txt")
+
+	if err := missing.WriteToPath(target); err == nil {
+		t.Fatal("expected error for missing source")
+	}
+	if target.Exists() {
+		t.Error("WriteToPath left orphan target file when source was missing")
+	}
+
+	dir := tmp.Join("srcdir")
+	if err := dir.MkdirIfNotExist(); err != nil {
+		t.Fatalf("MkdirIfNotExist: %v", err)
+	}
+	if err := dir.WriteToPath(target); err == nil {
+		t.Fatal("expected error when source is a directory")
+	}
+	if target.Exists() {
+		t.Error("WriteToPath left orphan target file when source was a directory")
+	}
+}
+
+func TestReadDirPropagatesNotExist(t *testing.T) {
+	missing := New(t.TempDir(), "does-not-exist")
+	_, err := missing.ReadDir()
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("expected fs.ErrNotExist, got %v", err)
 	}
 }

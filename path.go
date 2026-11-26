@@ -77,10 +77,10 @@ func (p Path) Split() (dir, file Path) {
 	return Path(p1), Path(p2)
 }
 
-// Segments returns the non-empty path segments split on [os.PathSeparator].
+// Segments returns the non-empty path segments split on [os.PathSeparator] and '/'.
 func (p Path) Segments() []string {
 	return strings.FieldsFunc(string(p), func(r rune) bool {
-		return r == os.PathSeparator
+		return r == os.PathSeparator || r == '/'
 	})
 }
 
@@ -92,10 +92,6 @@ func (p Path) Rel[T ~string](child T) (Path, error) {
 
 // Abs returns an absolute representation of p.
 func (p Path) Abs() (Path, error) {
-	if p.IsAbs() {
-		return p, nil
-	}
-
 	abs, err := filepath.Abs(string(p))
 	return Path(abs), err
 }
@@ -142,6 +138,9 @@ func (p Path) Ext() Path {
 // BaseWithoutExt returns the base name of p without its final extension.
 func (p Path) BaseWithoutExt() Path {
 	base := p.Base()
+	if base == "." || base == ".." {
+		return base
+	}
 	segs := strings.Split(string(base), ".")
 	if len(segs) == 1 || len(segs) == 2 && segs[0] == "" {
 		return base
@@ -161,9 +160,12 @@ func (p Path) AddExt[T ~string](ext T) Path {
 // HasExt reports whether p has the given file extension (with or without leading dot).
 func (p Path) HasExt[T ~string](ext T) bool {
 	base := string(p.Base())
-	actualExt := filepath.Ext(base)
-	if actualExt == base && strings.HasPrefix(base, ".") {
-		actualExt = ""
+	var actualExt string
+	if base != "." && base != ".." {
+		actualExt = filepath.Ext(base)
+		if actualExt == base && strings.HasPrefix(base, ".") {
+			actualExt = ""
+		}
 	}
 	e := string(ext)
 	if e == "" {

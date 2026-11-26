@@ -3,10 +3,16 @@
 package ppath
 
 import (
+	"errors"
 	"fmt"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+func isCrossDeviceErr(err error) bool {
+	return errors.Is(err, syscall.EXDEV)
+}
 
 func diskUsage(path string) (Usage, error) {
 	var st unix.Statfs_t

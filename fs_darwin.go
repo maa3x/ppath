@@ -20,9 +20,9 @@ func getTimes(path string) (created, modified, accessed time.Time) {
 
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
 		accessed = time.Unix(int64(stat.Atimespec.Sec), int64(stat.Atimespec.Nsec))
-		if stat.Birthtimespec.Sec != 0 {
+		if stat.Birthtimespec.Sec > 0 {
 			created = time.Unix(int64(stat.Birthtimespec.Sec), int64(stat.Birthtimespec.Nsec))
-		} else if stat.Ctimespec.Sec != 0 {
+		} else if stat.Ctimespec.Sec > 0 {
 			created = time.Unix(int64(stat.Ctimespec.Sec), int64(stat.Ctimespec.Nsec))
 		}
 	}

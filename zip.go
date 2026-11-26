@@ -13,7 +13,7 @@ import (
 // WriteZipArchive creates a zip archive at zipFilePath containing p (and its contents if p is a directory).
 func (p Path) WriteZipArchive[T ~string](zipFilePath T) (retErr error) {
 	if !p.Exists() {
-		return errz.E("src directory does not exist: " + string(p))
+		return errz.E("source does not exist: " + string(p))
 	}
 
 	zipFile, err := Path(zipFilePath).Create()
@@ -21,11 +21,10 @@ func (p Path) WriteZipArchive[T ~string](zipFilePath T) (retErr error) {
 		return errz.E("create zip file "+string(zipFilePath), err)
 	}
 	defer func() {
-		hadErr := retErr != nil
 		if err := zipFile.Close(); err != nil && retErr == nil {
 			retErr = errz.E("close zip file "+string(zipFilePath), err)
 		}
-		if hadErr {
+		if retErr != nil {
 			retErr = errz.Join(retErr, Path(zipFilePath).Remove())
 		}
 	}()
@@ -62,6 +61,9 @@ func (p Path) WriteToZipWriter(zw *zip.Writer, destInfo fs.FileInfo) error {
 		if err != nil {
 			return errz.E("read file stat "+string(p), err)
 		}
+		if !stat.Mode().IsRegular() {
+			return errz.E("unsupported file type " + string(p))
+		}
 		if destInfo != nil && os.SameFile(stat, destInfo) {
 			return nil
 		}
@@ -73,11 +75,20 @@ func (p Path) WriteToZipWriter(zw *zip.Writer, destInfo fs.FileInfo) error {
 		return p.writeFileToZip(p.Base(), zw, header)
 	}
 
-	walkErr := p.Walk(func(path string, d fs.DirEntry, itemErr error) error {
+	walkRoot := p
+	if p.IsSymlink() {
+		resolved, err := filepath.EvalSymlinks(string(p))
+		if err != nil {
+			return errz.E("resolve symlink "+string(p), err)
+		}
+		walkRoot = Path(resolved)
+	}
+
+	walkErr := walkRoot.Walk(func(path string, d fs.DirEntry, itemErr error) error {
 		if itemErr != nil {
 			return errz.E("walk item error "+path, itemErr)
 		}
-		if path == string(p) {
+		if path == string(walkRoot) {
 			return nil
 		}
 
@@ -89,7 +100,7 @@ func (p Path) WriteToZipWriter(zw *zip.Writer, destInfo fs.FileInfo) error {
 			return nil
 		}
 
-		relPath, err := p.Rel(path)
+		relPath, err := walkRoot.Rel(path)
 		if err != nil {
 			return errz.E("calculate relative path "+path, err)
 		}
@@ -120,6 +131,10 @@ func (p Path) WriteToZipWriter(zw *zip.Writer, destInfo fs.FileInfo) error {
 			if _, err := zw.CreateHeader(header); err != nil {
 				return errz.E("create zip directory header "+path, err)
 			}
+			return nil
+		}
+
+		if !info.Mode().IsRegular() {
 			return nil
 		}
 

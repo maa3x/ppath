@@ -18,7 +18,6 @@ Here is a quick example of how to use the library:
 package main
 
 import (
-  "fmt"
   "log"
 
   "github.com/maa3x/ppath"

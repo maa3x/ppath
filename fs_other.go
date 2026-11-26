@@ -3,11 +3,17 @@
 package ppath
 
 import (
+	"errors"
 	"os"
+	"syscall"
 	"time"
 
 	"github.com/maa3x/errz"
 )
+
+func isCrossDeviceErr(err error) bool {
+	return errors.Is(err, syscall.EXDEV)
+}
 
 func getTimes(path string) (created, modified, accessed time.Time) {
 	info, err := os.Stat(path)
